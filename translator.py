@@ -5,8 +5,8 @@ from pygame.locals import *
 import library_handler as lh
 import el_compiler as elc
 
-print("FractalScript, An ExtremeRay Project, 2025-2026")
-print("For more info, please refer to https://ezcode.unaux.com")
+print("FractalScript, A FractalLabs Project, 2025-2026")
+print("For more info, please refer to https://sc.extremeteam.online")
 print()
 
 def _parse_lib_call_args(args_str):
