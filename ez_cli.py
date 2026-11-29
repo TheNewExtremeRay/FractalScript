@@ -9,8 +9,12 @@ Usage:
     ez help         Show available commands
 """
 
+import json
 import os
+import re
 import sys
+import urllib.error
+import urllib.parse
 import urllib.request
 
 FRACTALSCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -18,12 +22,13 @@ LIBRARIES_DIR = os.path.join(FRACTALSCRIPT_DIR, "libraries")
 
 # EzLibraryInstaller (eli) remote library hosts
 ELI_HOSTS = [
-    "sc.extremeteam.online",
     "eli.extremeteam.online",
+    "sc.extremeteam.online",
     "eli.extremteam.online",
     "eli.extreme-team.online",
 ]
 ELI_PATHS = ["libs", "library", "libraries", ""]
+ELI_API_LIST = "/api/list"
 
 
 def _normalize_github_url(url):
@@ -71,24 +76,58 @@ def install_library(url):
         return True
 
 
+def _fetch_text(url, timeout=10, accept="*/*"):
+    """GET a URL and return its body decoded as text."""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": accept,
+            "User-Agent": "EzCLI/1.0 (FractalScript EzLibraryInstaller client)",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def _eli_api_list(host, query=""):
+    """GET https://<host>/api/list and return (payload, url), or (None, None)."""
+    for base in (f"https://{host}", f"http://{host}"):
+        url = f"{base}{ELI_API_LIST}"
+        if query:
+            url += "?q=" + urllib.parse.quote_plus(query)
+        try:
+            payload = json.loads(_fetch_text(url, accept="application/json"))
+        except urllib.error.HTTPError as e:
+            # The Worker answers 500 with a JSON body when its KV binding is
+            # missing, so keep that body instead of discarding it.
+            try:
+                payload = json.loads(e.read().decode("utf-8", errors="replace"))
+            except Exception:
+                continue
+        except Exception:
+            continue
+        if isinstance(payload, dict):
+            return payload, url
+    return None, None
+
+
 def _eli_candidate_urls(name):
     """Build candidate download URLs for an EzLibraryInstaller library name."""
     name = name.strip().strip("'\"")
-    if name.endswith(".el"):
+    if name.lower().endswith(".el"):
         name = name[:-3]
     urls = []
+    # Canonical layout from the ELI Worker: GET /libs/<name>.el
+    for host in ELI_HOSTS:
+        for base in (f"https://{host}", f"http://{host}"):
+            urls.append(f"{base}/libs/{name}.el")
+    # Alternate / legacy layouts, kept as fallbacks.
     for host in ELI_HOSTS:
         for base in (f"https://{host}", f"http://{host}"):
             for path in ELI_PATHS:
-                if path:
-                    segs = [path, "libs"]
-                else:
-                    segs = ["libs"]
-                for seg in segs:
-                    if seg:
-                        urls.append(f"{base}/{seg}/{name}.el")
-                    else:
-                        urls.append(f"{base}/{name}.el")
+                if path and path != "libs":
+                    urls.append(f"{base}/{path}/{name}.el")
+            urls.append(f"{base}/{name}.el")
     # de-duplicate while preserving order
     seen = set()
     out = []
@@ -182,42 +221,94 @@ def install_eli_library(name):
     except Exception:
         pass
     if last_403:
-        print(f"  {RED}Note: all reachable eli.extremteam.online URLs returned 403.{RESET}")
-        print(f"  {RED}The file is reachable in a browser at: {last_403}{RESET}")
+        print(f"  {RED}Note: every reachable ELI URL answered 403 from this machine.{RESET}")
+        print(f"  {RED}The file opens in a browser at: {last_403}{RESET}")
     print(f"  {RED}Could not find or install '{lib_name}' from EzLibraryInstaller.{RESET}")
     print(f"  {YELLOW}Tried {tried} candidate URLs.{RESET}")
     return False
 
 
-
-def list_eli_libraries():
-    """Best-effort listing of libraries available on EzLibraryInstaller."""
+def list_eli_libraries(query=""):
+    """List the libraries published on ELI by asking its Worker for /api/list."""
     GREEN = "\033[32m"
     CYAN = "\033[36m"
     RED = "\033[31m"
     YELLOW = "\033[33m"
     RESET = "\033[0m"
 
-    print(f"{CYAN}  Fetching available libraries from EzLibraryInstaller...{RESET}")
+    query = (query or "").strip()
+    suffix = f" matching '{query}'" if query else ""
+    print(f"{CYAN}  EzLibraryInstaller: fetching {ELI_API_LIST}...{RESET}")
+
+    api_error = None
+    for host in ELI_HOSTS:
+        payload, _url = _eli_api_list(host, query)
+        if payload is None:
+            continue
+        if not payload.get("ok"):
+            if api_error is None:
+                api_error = (host, str(payload.get("error") or "unknown error"))
+            continue
+        libs = [
+            lib for lib in (payload.get("libraries") or [])
+            if isinstance(lib, dict) and lib.get("name")
+        ]
+        if not libs:
+            print(f"  {YELLOW}No libraries on ELI{suffix} yet.{RESET}")
+            print(f"  {YELLOW}Upload the first one at https://{host}/{RESET}")
+            return
+        count = payload.get("count", len(libs))
+        print(f"  {GREEN}Available libraries{suffix} ({count}) from {host}:{RESET}")
+        print()
+        for lib in libs:
+            name = str(lib.get("name"))
+            version = str(lib.get("version") or "1.0.0")
+            author = " ".join(str(lib.get("author") or "").split())
+            # Some uploads store a whole file in the description: keep one line.
+            description = " ".join(str(lib.get("description") or "").split())
+            if len(description) > 120:
+                description = description[:117].rstrip() + "..."
+            size = lib.get("size") or 0
+            info = f"v{version}"
+            if isinstance(size, (int, float)) and size > 0:
+                info += f"  {size / 1024:.1f} KB" if size >= 1024 else f"  {int(size)} B"
+            if author:
+                info += f"  by {author}"
+            print(f"    {GREEN}{name:<20}{RESET} {CYAN}{info}{RESET}")
+            if description:
+                print(f"      {description}")
+        print()
+        print(f"  {YELLOW}Install with:{RESET} eli <name>{RESET}")
+        return
+
+    if api_error:
+        host, error = api_error
+        print(f"  {RED}ELI ({host}) could not list libraries: {error}{RESET}")
+        if "KV" in error:
+            print(f"  {YELLOW}Hint: the Worker needs a KV binding named exactly ELI_KV (namespace 'eli-libs').{RESET}")
+        return
+
+    # /api/list is unreachable (offline, blocked, or an older deploy) — scrape.
+    print(f"  {YELLOW}{ELI_API_LIST} unreachable, scanning library pages instead...{RESET}")
     found = set()
     for host in ELI_HOSTS:
         for base in (f"https://{host}", f"http://{host}"):
             for path in ("libs", "libraries", ""):
                 url = f"{base}/{path}" if path else base
                 try:
-                    with urllib.request.urlopen(url, timeout=10) as resp:
-                        text = resp.read().decode("utf-8", errors="replace")
-                    import re
-                    for m in re.finditer(r'([A-Za-z0-9_\-]+)\.el', text):
-                        found.add(m.group(1))
+                    text = _fetch_text(url, timeout=10, accept="text/html")
                 except Exception:
                     continue
+                for m in re.finditer(r'([A-Za-z0-9_\-]+)\.el', text):
+                    found.add(m.group(1))
     if found:
         print(f"  {GREEN}Available libraries:{RESET}")
         for n in sorted(found):
             print(f"    {n}")
+        print()
+        print(f"  {YELLOW}Install with:{RESET} eli <name>{RESET}")
     else:
-        print(f"  {RED}Could not retrieve library list (site may be offline).{RESET}")
+        print(f"  {RED}Could not reach EzLibraryInstaller (site may be offline).{RESET}")
         print(f"  {YELLOW}You can still install by name: eli <library-name>{RESET}")
 
 
@@ -352,7 +443,7 @@ def main():
         run_script(args[1])
 
     elif command == "eli":
-        if len(args) < 2:
+        if len(args) < 2 or args[1].lower() == "list":
             list_eli_libraries()
         else:
             success = install_eli_library(args[1])
@@ -367,6 +458,7 @@ def main():
         print("Commands:")
         print("  (no args)           Open interactive terminal")
         print("  lib <url>           Install a .el library from URL")
+        print("  eli                 List libraries published on EzLibraryInstaller")
         print("  eli <name>          Install a library from EzLibraryInstaller")
         print("  run <file.ez>       Run a FractalScript script")
         print("  libs                List installed libraries")
