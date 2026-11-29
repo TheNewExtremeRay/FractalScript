@@ -57,7 +57,25 @@ current_loop = "Main"
 screen = None
 font = None
 text_lines = []
+
 key_states = {}
+grid = []
+
+def make_grid(w, h):
+    global grid
+    grid = [[0 for _ in range(w)] for _ in range(h)]
+
+def draw_grid():
+    if screen is None:
+        return
+    screen.fill((0, 0, 0))
+    for r, row in enumerate(grid):
+        for c, val in enumerate(row):
+            y = r * CELL_HEIGHT
+            x = c * CELL_HEIGHT
+            color = (60, 60, 60) if val == 0 else (200, 200, 200)
+            pygame.draw.rect(screen, color, (x, y, CELL_HEIGHT-2, CELL_HEIGHT-2))
+    pygame.display.flip()
 
 def debug_print(*args):
     if DEBUG:
@@ -69,6 +87,8 @@ def init_screen():
     screen = pygame.display.set_mode((WINDOW_W, WINDOW_H))
     font = pygame.font.SysFont("Consolas", FONT_SIZE)
     pygame.display.set_caption("FractalScript Text Interface")
+    make_grid(1, 1)
+    draw_grid()
     draw_text()
 
 def draw_text():
@@ -188,6 +208,48 @@ def parse_text_loop_body(lines):
 
         if line == "}":
             in_if_chain = False
+            continue
+
+        m = re.match(r'set\s*\(Grid\[r(\d+),\s*c(\d+)\]\s*\{(.+?)\}\)', line)
+        if m:
+            r, c, val = m.groups()
+            r, c = int(r)-1, int(c)-1
+            val = val.strip().strip('"').strip("'")
+            def grid_action(r=r, c=c, val=val):
+                try:
+                    v_int = int(val)
+                    if 0 <= r < len(grid) and 0 <= c < len(grid[0]):
+                        grid[r][c] = v_int
+                except ValueError:
+                    print(f"Warning: grid set value must be an integer in text mode (got {val})")
+                    return
+                draw_grid()
+            if blocks and blocks[-1].get("type") == "if_chain" and in_if_chain:
+                blocks[-1]["blocks"][-1]["actions"].append(grid_action)
+            else:
+                blocks.append({"type": "action", "action": grid_action})
+            continue
+
+        m = re.match(r'set\s*\(Grid\[r(\d+),\s*c(\d+),\s*r(\d+),\s*c(\d+)\]\s*\{(.+?)\}\)', line)
+        if m:
+            r1, c1, r2, c2, val = m.groups()
+            r1, c1, r2, c2 = int(r1)-1, int(c1)-1, int(r2)-1, int(c2)-1
+            val = val.strip().strip('"').strip("'")
+            def region_action(r1=r1, c1=c1, r2=r2, c2=c2, val=val):
+                try:
+                    v_int = int(val)
+                    for rr in range(max(0, r1), min(len(grid), r2 + 1)):
+                        for cc in range(max(0, c1), min(len(grid[0]), c2 + 1)):
+                            if 0 <= rr < len(grid) and 0 <= cc < len(grid[0]):
+                                grid[rr][cc] = v_int
+                except ValueError:
+                    print(f"Warning: region set value must be an integer in text mode (got {val})")
+                    return
+                draw_grid()
+            if blocks and blocks[-1].get("type") == "if_chain" and in_if_chain:
+                blocks[-1]["blocks"][-1]["actions"].append(region_action)
+            else:
+                blocks.append({"type": "action", "action": region_action})
             continue
 
         m = re.match(r'set\s*\(Var\[(\w+)\]\s*\{(.+?)\}\)', line)

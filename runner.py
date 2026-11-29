@@ -84,6 +84,24 @@ def _is_float(s):
     except ValueError:
         return False
 
+def _resolve_image_path(val):
+    path = val.replace("/", os.sep).replace("(C:)", "C:").replace("(E:)", "E:")
+    if not os.path.isabs(path):
+        path = os.path.abspath(os.path.join(os.getcwd(), path))
+    return path
+
+def _grid_value(val):
+    """Return (value, error): a color index int or an image scaled to one cell."""
+    try:
+        return int(val), None
+    except ValueError:
+        pass
+    try:
+        image = pygame.image.load(_resolve_image_path(val))
+        return pygame.transform.scale(image, (cell_size, cell_size)), None
+    except Exception as e:
+        return None, e
+
 def _do_import(lib_name):
     name = lib_name.lower()
     if name.endswith(".el"):
@@ -197,35 +215,36 @@ def translate_file(filename):
             if match:
                 r, c, val = match.groups()
                 r, c = int(r)-1, int(c)-1
-                try:
-                    val_int = int(val)
-                    action = lambda rr=r, cc=c, vv=val_int: (
-                        grid.__setitem__(rr, [*grid[rr][:cc], vv, *grid[rr][cc+1:]]), draw_grid()
-                    )
-                except ValueError:
-                    img_path = val.strip('"').replace("(E:)", "E:").replace("\\", "\\\\")
-                    try:
-                        image = pygame.image.load(img_path)
-                        image = pygame.transform.scale(image, (cell_size, cell_size))
-                        action = lambda rr=r, cc=c, img=image: (
-                            grid.__setitem__(rr, [*grid[rr][:cc], img, *grid[rr][cc+1:]]), draw_grid()
-                        )
-                    except:
-                        continue
+                val = val.strip().strip('"').strip("'")
+                def cell_action(r=r, c=c, val=val):
+                    value, err = _grid_value(val)
+                    if value is None:
+                        print(f"Warning: cannot set grid[{r+1},{c+1}] to {val}: {err}")
+                        return
+                    if 0 <= r < len(grid) and 0 <= c < len(grid[0]):
+                        grid[r][c] = value
+                    draw_grid()
                 if in_block == "if_chain" and current_chain is not None:
-                    current_chain["blocks"][-1]["actions"].append(action)
+                    current_chain["blocks"][-1]["actions"].append(cell_action)
                 else:
-                    loop_blocks[current_loop]["actions"].append({"type": "action", "action": action})
+                    loop_blocks[current_loop]["actions"].append({"type": "action", "action": cell_action})
                 continue
 
-            match = re.match(r'set\s*\(Grid\[r(\d+),\s*c(\d+),\s*r(\d+),\s*c(\d+)\]\s*\{(\d+)\}\)', line)
+            match = re.match(r'set\s*\(Grid\[r(\d+),\s*c(\d+),\s*r(\d+),\s*c(\d+)\]\s*\{(.+?)\}\)', line)
             if match:
-                r1, c1, r2, c2, val = map(int, match.groups())
-                def region_action(r1=r1, c1=c1, r2=r2, c2=c2, vv=val):
-                    for rr in range(r1-1, r2):
-                        for cc in range(c1-1, c2):
-                            if isinstance(grid[rr][cc], int):
-                                grid[rr][cc] = vv
+                r1, c1, r2, c2, val = match.groups()
+                r1, c1, r2, c2 = int(r1)-1, int(c1)-1, int(r2)-1, int(c2)-1
+                val = val.strip().strip('"').strip("'")
+                def region_action(r1=r1, c1=c1, r2=r2, c2=c2, val=val):
+                    value, err = _grid_value(val)
+                    if value is None:
+                        print(f"Warning: cannot set region [{r1+1},{c1+1}]-[{r2+1},{c2+1}] to {val}: {err}")
+                        return
+                    if not grid:
+                        return
+                    for rr in range(max(0, r1), min(len(grid), r2 + 1)):
+                        for cc in range(max(0, c1), min(len(grid[0]), c2 + 1)):
+                            grid[rr][cc] = value
                     draw_grid()
                 if in_block == "if_chain" and current_chain is not None:
                     current_chain["blocks"][-1]["actions"].append(region_action)
@@ -268,8 +287,6 @@ def translate_file(filename):
                 continue
 
             print(f"Warning: Unknown command: {line}")
-
-
 def _apply_overrides():
     """Read GLOBAL_OVERRIDES from el_compiler and apply grid operations."""
     global cell_size, screen
